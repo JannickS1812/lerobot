@@ -247,6 +247,78 @@ class RTCProcessor:
 
         return result
 
+    def guide_x0(
+        self,
+        x0: Tensor,
+        time: float | Tensor,
+        prev_chunk_left_over: Tensor | None,
+        inference_delay: int = 0,
+        execution_horizon: int | None = None,
+    ) -> Tensor:
+        """Prefix guidance for a denoiser that predicts the clean sample directly.
+
+        :meth:`denoise_step` assumes a velocity field and recovers the clean
+        estimate as ``x1_t = x_t - time * v_t``. A model that predicts ``x0``
+        itself -- xVLA, and anything else in the shortcut/mean-flow family --
+        can substitute ``v_t = (x_t - x0) / time`` and map the guided velocity
+        back, which collapses to::
+
+            x0_guided = x0 + time * w(time) * weights * (prev - x0)
+
+        so the round trip through the velocity is pure arithmetic and is skipped
+        here. Alignment and weighting mirror what ``denoise_step`` does inline,
+        and ``tests/policies/rtc/test_guide_x0.py`` pins the two equal.
+
+        Args:
+            x0: ``[B, T, A]`` clean-sample prediction for this denoising step.
+            time: Normalized time, running 1 -> 0 as in ``denoise_step``.
+            prev_chunk_left_over: Unexecuted remainder of the previous chunk,
+                time-aligned to index 0 of ``x0``. ``None`` disables guidance.
+            inference_delay: Leading timesteps already committed to execution.
+            execution_horizon: Prefix-weight horizon; defaults to the config's,
+                and is clamped to what the leftover actually covers.
+        """
+        if prev_chunk_left_over is None:
+            return x0
+
+        if prev_chunk_left_over.ndim < 3:
+            prev_chunk_left_over = prev_chunk_left_over.unsqueeze(0)
+        prev_chunk_left_over = prev_chunk_left_over.to(device=x0.device, dtype=x0.dtype)
+
+        batch_size, chunk_size, action_dim = x0.shape
+        if execution_horizon is None:
+            execution_horizon = self.rtc_config.execution_horizon
+        # A horizon longer than the leftover has nothing left to merge against.
+        execution_horizon = min(execution_horizon, prev_chunk_left_over.shape[1])
+
+        if prev_chunk_left_over.shape[1] < chunk_size or prev_chunk_left_over.shape[2] < action_dim:
+            padded = x0.new_zeros(batch_size, chunk_size, action_dim)
+            padded[:, : prev_chunk_left_over.shape[1], : prev_chunk_left_over.shape[2]] = (
+                prev_chunk_left_over
+            )
+            prev_chunk_left_over = padded
+        else:
+            prev_chunk_left_over = prev_chunk_left_over[:, :chunk_size, :action_dim]
+
+        weights = self.get_prefix_weights(inference_delay, execution_horizon, chunk_size)
+        weights = weights.to(device=x0.device, dtype=x0.dtype).view(1, chunk_size, 1)
+
+        # Same schedule denoise_step computes inline; kept a separate copy so
+        # that method stays byte-identical to upstream for pi0/pi0.5/SmolVLA.
+        tau = torch.as_tensor(1 - time)
+        max_guidance_weight = torch.as_tensor(self.rtc_config.max_guidance_weight)
+        squared_one_minus_tau = (1 - tau) ** 2
+        inv_r2 = (squared_one_minus_tau + tau**2) / (squared_one_minus_tau)
+        c = torch.nan_to_num((1 - tau) / tau, posinf=max_guidance_weight)
+        guidance_weight = torch.nan_to_num(c * inv_r2, posinf=max_guidance_weight)
+        guidance_weight = torch.minimum(guidance_weight, max_guidance_weight)
+
+        blend = time * guidance_weight.to(device=x0.device, dtype=x0.dtype) * weights
+        guided = x0 + blend * (prev_chunk_left_over - x0)
+
+        self.track(time=time, x1_t=x0, weights=weights, guidance_weight=guidance_weight)
+        return guided
+
     def get_prefix_weights(self, start, end, total):
         start = min(start, end)
 

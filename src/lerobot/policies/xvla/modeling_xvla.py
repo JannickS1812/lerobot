@@ -24,12 +24,16 @@ import os
 from collections import deque
 from pathlib import Path
 
+from typing import TypedDict
+
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
+from typing_extensions import Unpack
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.policies.pretrained import PreTrainedPolicy, T
+from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.policies.utils import populate_queues
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_TOKENS, OBS_STATE
 
@@ -38,6 +42,13 @@ from .configuration_florence2 import Florence2Config
 from .configuration_xvla import XVLAConfig
 from .modeling_florence2 import Florence2ForConditionalGeneration
 from .soft_transformer import SoftPromptedTransformer
+
+
+class ActionSelectKwargs(TypedDict, total=False):
+    inference_delay: int | None
+    prev_chunk_left_over: Tensor | None
+    execution_horizon: int | None
+    return_raw: bool
 
 
 class XVLAModel(nn.Module):
@@ -50,9 +61,11 @@ class XVLAModel(nn.Module):
         config: XVLAConfig,
         florence_config: Florence2Config,
         proprio_dim: int,
+        rtc_processor: RTCProcessor | None = None,
     ) -> None:
         super().__init__()
         self.config = config
+        self.rtc_processor = rtc_processor
         self.chunk_size: int = config.chunk_size
         self.use_proprio: bool = config.use_proprio
 
@@ -154,6 +167,9 @@ class XVLAModel(nn.Module):
             for param in self.transformer.soft_prompt_hub.parameters():
                 param.requires_grad = False
 
+    def _rtc_enabled(self):
+        return self.config.rtc_config is not None and self.config.rtc_config.enabled
+
     def forward_vlm(
         self,
         input_ids: torch.LongTensor,
@@ -237,7 +253,15 @@ class XVLAModel(nn.Module):
         domain_id: torch.LongTensor,
         proprio: torch.Tensor,
         steps: int,
+        **kwargs: Unpack[ActionSelectKwargs],
     ) -> torch.Tensor:
+        """Flow-sample one action chunk, optionally under RTC prefix guidance.
+
+        ``kwargs`` carries the RTC arguments, read only when RTC is enabled --
+        the same shape ``PI05Pytorch.sample_actions`` uses. xVLA predicts the
+        clean action directly rather than a velocity field, so guidance goes
+        through ``RTCProcessor.guide_x0`` instead of ``denoise_step``.
+        """
         self.eval()
 
         target_dtype = self._get_target_dtype()
@@ -254,7 +278,8 @@ class XVLAModel(nn.Module):
 
         steps = max(1, int(steps))
         for i in range(steps, 0, -1):
-            t = torch.full((batch_size,), i / steps, device=proprio.device, dtype=target_dtype)
+            time = i / steps
+            t = torch.full((batch_size,), time, device=proprio.device, dtype=target_dtype)
             x_t = x1 * t.view(-1, 1, 1) + action * (1 - t).view(-1, 1, 1)
             proprio_m, x_t_m = self.action_space.preprocess(proprio, x_t)
             action = self.transformer(
@@ -264,6 +289,20 @@ class XVLAModel(nn.Module):
                 t=t,
                 **enc,
             )
+            if self._rtc_enabled():
+                action = self.rtc_processor.guide_x0(
+                    action,
+                    time,
+                    kwargs.get("prev_chunk_left_over"),
+                    inference_delay=kwargs.get("inference_delay") or 0,
+                    execution_horizon=kwargs.get("execution_horizon"),
+                )
+
+            if self.rtc_processor is not None and self.rtc_processor.is_debug_enabled():
+                self.rtc_processor.track(time=time, x_t=x_t, x1_t=action)
+
+        if kwargs.get("return_raw"):
+            return action
         return self.action_space.postprocess(action)
 
 
@@ -278,8 +317,30 @@ class XVLAPolicy(PreTrainedPolicy):
         config.validate_features()
         florence_config = config.get_florence_config()
         proprio_dim = config.max_state_dim if config.use_proprio else 0
-        self.model = XVLAModel(config=config, florence_config=florence_config, proprio_dim=proprio_dim)
+        self.init_rtc_processor()
+        self.model = XVLAModel(
+            config=config,
+            florence_config=florence_config,
+            proprio_dim=proprio_dim,
+            rtc_processor=self.rtc_processor,
+        )
         self.reset()
+
+    def init_rtc_processor(self):
+        """Initialize RTC processor if RTC is enabled in config."""
+        self.rtc_processor = None
+
+        # Create processor if config provided
+        # If RTC is not enabled - we can still track the denoising data
+        if self.config.rtc_config is not None:
+            self.rtc_processor = RTCProcessor(self.config.rtc_config)
+
+            model_value = getattr(self, "model", None)
+            if model_value is not None:
+                model_value.rtc_processor = self.rtc_processor
+
+    def _rtc_enabled(self) -> bool:
+        return self.config.rtc_config is not None and self.config.rtc_config.enabled
 
     def reset(self) -> None:
         self._queues = {
@@ -393,19 +454,30 @@ class XVLAPolicy(PreTrainedPolicy):
         log_dict["loss"] = total_loss.detach().item()
         return total_loss, log_dict
 
-    def _get_action_chunk(self, batch: dict[str, Tensor]) -> Tensor:
+    def _get_action_chunk(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         inputs = self._build_model_inputs(batch)
-        actions = self.model.generate_actions(**inputs, steps=self.config.num_denoising_steps)
+        actions = self.model.generate_actions(
+            **inputs, steps=self.config.num_denoising_steps, **kwargs
+        )
         return actions
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:  # noqa: ARG002
+    def predict_action_chunk(
+        self,
+        batch: dict[str, Tensor],
+        noise: Tensor | None = None,  # noqa: ARG002
+        **kwargs: Unpack[ActionSelectKwargs],
+    ) -> Tensor:
         self.eval()
         self._queues = populate_queues(self._queues, batch, exclude_keys=[ACTION])
-        return self._get_action_chunk(batch)
+        return self._get_action_chunk(batch, **kwargs)
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:  # noqa: ARG002
+        assert not self._rtc_enabled(), (
+            "RTC is not supported for select_action, use it with predict_action_chunk"
+        )
+
         self.eval()
         self._queues = populate_queues(self._queues, batch, exclude_keys=[ACTION])
 
